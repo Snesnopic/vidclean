@@ -2066,6 +2066,137 @@ void test_review_container_regressions(const fs::path& dir) {
             EXPECT(static_cast<uint8_t>(*(it + 9)) == 0x18u);
         }
     }
+
+    // Defect 1 (2026-12-24): stray stco outside stbl (damaged stbl size=8) alongside a valid track
+    {
+        const std::vector<uint8_t> idr = lp_nal({0x65, 0x88, 0x84, 0x21});
+        const std::vector<uint8_t> aud_s = {0x21, 0x10, 0x05, 0x06};
+
+        auto make_stts1 = []() {
+            std::vector<uint8_t> p(16, 0);
+            write_be32(p.data() + 4, 1u); write_be32(p.data() + 8, 1u); write_be32(p.data() + 12, 1000u);
+            return make_box("stts", p);
+        };
+        auto make_stsc1 = []() {
+            std::vector<uint8_t> p(20, 0);
+            write_be32(p.data() + 4, 1u); write_be32(p.data() + 8, 1u);
+            write_be32(p.data() + 12, 1u); write_be32(p.data() + 16, 1u);
+            return make_box("stsc", p);
+        };
+        auto make_stsz1 = [](uint32_t sz) {
+            std::vector<uint8_t> p(16, 0);
+            write_be32(p.data() + 8, 1u); write_be32(p.data() + 12, sz);
+            return make_box("stsz", p);
+        };
+        auto make_stco1 = [](uint32_t off) {
+            std::vector<uint8_t> p(12, 0);
+            write_be32(p.data() + 4, 1u); write_be32(p.data() + 8, off);
+            return make_box("stco", p);
+        };
+
+        auto build_stray = [&](uint32_t off1, uint32_t off2, bool include_wide) {
+            // track 1: damaged empty stbl (size=8) with stsd/stts/stsc/stsz/stco as direct children of minf
+            std::vector<uint8_t> minf1_p;
+            append_vec(minf1_p, make_box("vmhd", std::vector<uint8_t>(12, 0)));
+            append_vec(minf1_p, make_dinf(true));
+            append_vec(minf1_p, make_box("stbl", {})); // damaged size=8!
+            append_vec(minf1_p, make_visual_stsd("avc1", "avcC", make_avcc_payload(kH264Sps0, kH264Pps0)));
+            append_vec(minf1_p, make_stts1());
+            append_vec(minf1_p, make_stsc1());
+            append_vec(minf1_p, make_stsz1(static_cast<uint32_t>(idr.size())));
+            append_vec(minf1_p, make_stco1(off1));
+            std::vector<uint8_t> mdia1_p;
+            append_vec(mdia1_p, make_mdhd(30000u, 1000u));
+            append_vec(mdia1_p, make_hdlr("vide"));
+            append_vec(mdia1_p, make_box("minf", minf1_p));
+            std::vector<uint8_t> trak1_p;
+            append_vec(trak1_p, make_tkhd(1u, 1000u));
+            append_vec(trak1_p, make_box("mdia", mdia1_p));
+
+            // track 2: normal valid audio track
+            std::vector<uint8_t> stbl2_p;
+            append_vec(stbl2_p, make_sound_stsd("mp4a"));
+            append_vec(stbl2_p, make_stts1());
+            append_vec(stbl2_p, make_stsc1());
+            append_vec(stbl2_p, make_stsz1(static_cast<uint32_t>(aud_s.size())));
+            append_vec(stbl2_p, make_stco1(off2));
+            std::vector<uint8_t> minf2_p;
+            append_vec(minf2_p, make_box("smhd", std::vector<uint8_t>(8, 0)));
+            append_vec(minf2_p, make_dinf(true));
+            append_vec(minf2_p, make_box("stbl", stbl2_p));
+            std::vector<uint8_t> mdia2_p;
+            append_vec(mdia2_p, make_mdhd(48000u, 1000u));
+            append_vec(mdia2_p, make_hdlr("soun"));
+            append_vec(mdia2_p, make_box("minf", minf2_p));
+            std::vector<uint8_t> trak2_p;
+            append_vec(trak2_p, make_tkhd(2u, 1000u));
+            append_vec(trak2_p, make_box("mdia", mdia2_p));
+
+            std::vector<uint8_t> moov_p;
+            append_vec(moov_p, make_mvhd(30000u, 1000u));
+            append_vec(moov_p, make_box("trak", trak1_p));
+            append_vec(moov_p, make_box("trak", trak2_p));
+
+            std::vector<uint8_t> mdat_p = idr;
+            append_vec(mdat_p, aud_s);
+            std::vector<uint8_t> out;
+            append_vec(out, make_ftyp());
+            if (include_wide) append_vec(out, make_box("wide", {}));
+            append_vec(out, make_box("mdat", mdat_p));
+            append_vec(out, make_box("moov", moov_p));
+            return out;
+        };
+        const uint32_t base_off = static_cast<uint32_t>(make_ftyp().size() + 8u + 8u);
+        const auto stray_in = build_stray(base_off, base_off + static_cast<uint32_t>(idr.size()), true);
+        // simulate pre-fix bug: wide removed, track 2 stco shifted by -8, track 1 stray stco left stale
+        const auto stray_bad = build_stray(base_off, base_off - 8u + static_cast<uint32_t>(idr.size()), false);
+
+        const fs::path in_p = dir / "rev_stray_stco.mov";
+        const fs::path out_p = dir / "rev_stray_stco_out.mov";
+        const fs::path bad_p = dir / "rev_stray_stco_bad.mov";
+        write_bytes(in_p, stray_in);
+        write_bytes(bad_p, stray_bad);
+        Stats st;
+        EXPECT(!clean_file(in_p, out_p, quiet, &st));
+        EXPECT(st.status == Status::skipped);
+        EXPECT(!fs::exists(out_p));
+        EXPECT(!verify_equal(in_p, bad_p, quiet.on_message));
+    }
+
+    // Defect 2 (2026-12-24): iloc hidden inside meco/meta (and inside unknown box) must be refused & rejected by --verify
+    {
+        const std::vector<uint8_t> idr = lp_nal({0x65, 0x88, 0x84, 0x21});
+        auto mp4 = make_synthetic_mp4({idr}, true, 16, 0, 0, 0, false, false);
+        std::vector<uint8_t> meta_p(4, 0);
+        append_vec(meta_p, make_box("iloc", std::vector<uint8_t>(22, 0x01)));
+        const auto meco = make_box("meco", make_box("meta", meta_p));
+
+        std::vector<uint8_t> with_meco = mp4;
+        append_vec(with_meco, meco);
+        const fs::path in_p = dir / "rev_meco_iloc.mp4";
+        const fs::path out_p = dir / "rev_meco_iloc_out.mp4";
+        write_bytes(in_p, with_meco);
+        Stats st;
+        EXPECT(!clean_file(in_p, out_p, quiet, &st));
+        EXPECT(st.status == Status::skipped);
+        EXPECT(!fs::exists(out_p));
+
+        // simulate pre-fix bug: top free removed and stco shifted, leaving meco/meta/iloc stale
+        auto shrunk = make_synthetic_mp4({idr}, true, 0, 0, 0, 0, false, false);
+        append_vec(shrunk, meco);
+        const fs::path bad_p = dir / "rev_meco_iloc_bad.mp4";
+        write_bytes(bad_p, shrunk);
+        EXPECT(!verify_equal(in_p, bad_p, quiet.on_message));
+
+        // also test unknown container inside moov holding saio
+        const auto unk_saio = make_box("xxxx", make_box("saio", std::vector<uint8_t>(16, 0)));
+        const auto moov_unk = make_synthetic_mp4({idr}, true, 16, 0, 0, 0, false, false, false, &unk_saio);
+        const fs::path unk_p = dir / "rev_unk_saio.mp4";
+        write_bytes(unk_p, moov_unk);
+        Stats st_u;
+        EXPECT(!clean_file(unk_p, dir / "rev_unk_saio_out.mp4", quiet, &st_u));
+        EXPECT(st_u.status == Status::skipped);
+    }
 }
 
 } // namespace

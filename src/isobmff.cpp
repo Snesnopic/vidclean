@@ -419,6 +419,75 @@ void scan_top_box_special_stream(std::ifstream& in, const Box& b, int depth, Spe
     }
 }
 
+// scans raw non-mdat bytes for unpatched offset tables or fixed-offset boxes regardless of box nesting
+const char* find_unknown_offsets_mem(const uint8_t* data, std::size_t size,
+                                     uint64_t origin, uint64_t region_end,
+                                     const std::vector<uint64_t>& known_tables) {
+    for (std::size_t i = 4u; i + 4u <= size; ++i) {
+        const uint8_t* t = data + i;
+        if (*t != 's' && *t != 'c' && *t != 'i' && *t != 'g' && *t != 't' && *t != 'r' && *t != 'u') {
+            continue;
+        }
+        const auto is = [t](const char (&tag)[5]) { return std::memcmp(t, tag, 4) == 0; };
+        const uint64_t left = region_end - (origin + i);
+        const bool co64 = is("co64");
+        if (co64 || is("stco")) {
+            const uint32_t box_sz = read_be32(t - 4);
+            const std::size_t cnt_off = (box_sz == 1u) ? 16u : 8u;
+            const std::size_t entries_off = cnt_off + 4u;
+            if (i + entries_off > size || left < entries_off) continue;
+            const uint64_t count = read_be32(t + cnt_off);
+            const uint64_t width = co64 ? 8u : 4u;
+            if (count == 0u || count > (left - entries_off) / width) continue;
+            if (!std::binary_search(known_tables.begin(), known_tables.end(), origin + i)) {
+                return "chunk offset table outside sample table";
+            }
+        } else if (is("iloc") || is("saio") || is("gps ") || is("gps0") ||
+                   is("cmov") || is("rmra") || is("tfra")) {
+            const uint32_t len = read_be32(t - 4);
+            if (len > 1u && (len < 8u || static_cast<uint64_t>(len) - 4u > left)) continue;
+            if (is("iloc")) return "iloc item offsets";
+            if (is("saio")) return "saio auxiliary offsets";
+            if (is("gps ") || is("gps0")) return "camera GPS absolute-offset index box";
+            if (is("cmov") || is("rmra")) return "QuickTime compressed/reference moov";
+            return "tfra fragment offset index";
+        } else if (is("uuid")) {
+            const uint32_t len = read_be32(t - 4);
+            if (len > 1u && (len < 24u || static_cast<uint64_t>(len) - 4u > left)) continue;
+            const std::size_t uuid_off = (len == 1u) ? 12u : 4u;
+            if (i + uuid_off + 16u <= size && left >= uuid_off + 16u &&
+                std::memcmp(t + uuid_off, kC2paUuid, 16u) == 0) {
+                return "C2PA content credentials manifest";
+            }
+        }
+    }
+    return nullptr;
+}
+
+const char* find_unknown_offsets_stream(std::ifstream& in, const Box& b, bool& read_ok) {
+    constexpr std::size_t kOverlap = 32u;
+    read_ok = true;
+    if (b.total_size < 8u) return nullptr;
+    std::vector<uint8_t> buf;
+    uint64_t pos = b.start;
+    while (pos < b.end()) {
+        const std::size_t chunk = static_cast<std::size_t>(std::min<uint64_t>(b.end() - pos, kStreamBufBytes));
+        buf.resize(chunk);
+        in.seekg(static_cast<std::streamoff>(pos));
+        in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(chunk));
+        if (!in) {
+            read_ok = false;
+            return nullptr;
+        }
+        if (const char* why = find_unknown_offsets_mem(buf.data(), buf.size(), pos, b.end(), {})) {
+            return why;
+        }
+        if (pos + chunk >= b.end()) return nullptr;
+        pos += chunk - kOverlap;
+    }
+    return nullptr;
+}
+
 bool probe_stsd_video(const uint8_t* stsd_payload, std::size_t stsd_size,
                       bool is_video_handler, CodecConfigInfo& out_cfg, bool& out_encrypted) {
     out_cfg = {};
@@ -574,6 +643,7 @@ struct TrackInfo {
     uint64_t tkhd_duration = 0;
     uint64_t stsz_entries_rel = 0;
     uint64_t stco_entries_rel = 0;
+    uint64_t stco_type_pos = 0;
     std::vector<ElstEntry> elst;
     std::vector<uint32_t> sample_sizes;
     std::vector<uint64_t> chunk_offsets;
@@ -712,6 +782,7 @@ bool parse_track(const uint8_t* moov_data, uint64_t moov_start, const Box& trak,
         return false;
     }
 
+    int seen_stbl = 0;
     for (const auto& tc : trak_ch) {
         if (tc.is("tkhd")) {
             const uint8_t* p = moov_data + (tc.payload_start() - moov_start);
@@ -834,6 +905,7 @@ bool parse_track(const uint8_t* moov_data, uint64_t moov_start, const Box& trak,
                     continue;
                 }
                 if (!mnc.is("stbl")) continue;
+                if (++seen_stbl > 1) { err = "duplicate stbl"; return false; }
                 std::vector<Box> stbl_ch;
                 if (!parse_boxes_mem(moov_data, moov_start, mnc.payload_start(), mnc.end(), stbl_ch)) {
                     err = "malformed stbl";
@@ -841,6 +913,9 @@ bool parse_track(const uint8_t* moov_data, uint64_t moov_start, const Box& trak,
                 }
                 const uint8_t* stsd_ptr = nullptr;
                 std::size_t stsd_len = 0;
+                int seen_stsz = 0;
+                int seen_stsc = 0;
+                int seen_stco = 0;
                 for (const auto& sc : stbl_ch) {
                     const uint8_t* sp = moov_data + (sc.payload_start() - moov_start);
                     const uint64_t plen = sc.payload_size();
@@ -867,6 +942,7 @@ bool parse_track(const uint8_t* moov_data, uint64_t moov_start, const Box& trak,
                         }
                         if (enc) tr.encrypted = true;
                     } else if (sc.is("stsz")) {
+                        if (++seen_stsz > 1) { err = "duplicate stsz"; return false; }
                         if (plen < 12u) { err = "truncated stsz"; return false; }
                         tr.const_sample_size = read_be32(sp + 4);
                         tr.sample_count = read_be32(sp + 8);
@@ -886,6 +962,7 @@ bool parse_track(const uint8_t* moov_data, uint64_t moov_start, const Box& trak,
                             }
                         }
                     } else if (sc.is("stsc")) {
+                        if (++seen_stsc > 1) { err = "duplicate stsc"; return false; }
                         if (plen < 8u) { err = "truncated stsc"; return false; }
                         const uint32_t cnt = read_be32(sp + 4);
                         if (static_cast<uint64_t>(cnt) > (plen - 8u) / 12u) {
@@ -904,6 +981,7 @@ bool parse_track(const uint8_t* moov_data, uint64_t moov_start, const Box& trak,
                             }
                         }
                     } else if (sc.is("stco") || sc.is("co64")) {
+                        if (++seen_stco > 1) { err = "duplicate stco/co64"; return false; }
                         if (plen < 8u) { err = "truncated stco/co64"; return false; }
                         const bool is64 = sc.is("co64");
                         const uint32_t cnt = read_be32(sp + 4);
@@ -913,6 +991,7 @@ bool parse_track(const uint8_t* moov_data, uint64_t moov_start, const Box& trak,
                             return false;
                         }
                         tr.co64 = is64;
+                        tr.stco_type_pos = sc.start + 4u;
                         tr.stco_entries_rel = (sc.payload_start() + 8u) - moov_start;
                         tr.chunk_offsets.resize(cnt);
                         for (uint32_t i = 0; i < cnt; ++i) {
@@ -2687,6 +2766,39 @@ bool clean_fmp4_file(std::ifstream& in, uint64_t file_size,
 // Verification helpers
 // ============================================================================
 
+const char* find_unknown_offsets_file(std::ifstream& in,
+                                      const std::vector<Box>& top,
+                                      int moov_idx,
+                                      const std::vector<uint8_t>& moov_buf,
+                                      const std::vector<TrackInfo>& tracks,
+                                      bool has_moof,
+                                      bool& read_ok) {
+    read_ok = true;
+    std::vector<uint64_t> known_tables;
+    known_tables.reserve(tracks.size());
+    for (const auto& tr : tracks) {
+        if (tr.stco_type_pos != 0u) known_tables.push_back(tr.stco_type_pos);
+    }
+    std::sort(known_tables.begin(), known_tables.end());
+
+    const Box& moov_box = top[static_cast<std::size_t>(moov_idx)];
+    if (const char* why = find_unknown_offsets_mem(moov_buf.data(), moov_buf.size(),
+                                                   moov_box.start, moov_box.end(), known_tables)) {
+        return why;
+    }
+
+    for (std::size_t i = 0; i < top.size(); ++i) {
+        if (static_cast<int>(i) == moov_idx) continue;
+        const Box& b = top[i];
+        if (b.is("mdat")) continue;
+        if (has_moof && (b.is("moof") || b.is("mfra") || b.is("sidx") || b.is("styp"))) continue;
+        if (is_removable_padding_stream(in, b)) continue;
+        if (const char* why = find_unknown_offsets_stream(in, b, read_ok)) return why;
+        if (!read_ok) return nullptr;
+    }
+    return nullptr;
+}
+
 struct ParsedIso {
     std::ifstream in;
     uint64_t file_size = 0;
@@ -2701,6 +2813,7 @@ struct ParsedIso {
     uint64_t mvhd_duration = 0;
     bool has_moof = false;
     bool has_cmov = false;
+    bool has_unknown_offsets = false;
     SpecialBoxFlags special;
 };
 
@@ -2755,6 +2868,11 @@ bool load_iso(const std::filesystem::path& p, ParsedIso& out) {
             out.tracks.push_back(std::move(tr));
         }
     }
+    bool scan_ok = true;
+    if (find_unknown_offsets_file(out.in, out.top, moov_idx, out.moov_buf, out.tracks, out.has_moof, scan_ok) != nullptr) {
+        out.has_unknown_offsets = true;
+    }
+    if (!scan_ok) return false;
     if (!out.has_moof) {
         return build_track_chunks(out.tracks, out.mdats, out.file_size, out.chunks, err);
     }
@@ -2829,7 +2947,7 @@ bool compare_track_samples_stream(std::ifstream& fa, std::ifstream& fb,
 bool verify_defrag_equal(ParsedIso& pa, ParsedIso& pb) {
     if (pa.special.has_iloc || pb.special.has_iloc || pa.special.has_drm || pb.special.has_drm ||
         pa.special.has_c2pa || pb.special.has_c2pa || pa.special.has_gps || pb.special.has_gps ||
-        pa.has_cmov || pb.has_cmov) {
+        pa.has_cmov || pb.has_cmov || pa.has_unknown_offsets || pb.has_unknown_offsets) {
         return false;
     }
     if (pa.tracks.size() != pb.tracks.size()) return false;
@@ -3324,6 +3442,18 @@ bool clean_isobmff_file(const std::filesystem::path& input,
         tracks.push_back(std::move(tr));
     }
 
+    bool scan_ok = true;
+    if (const char* why = find_unknown_offsets_file(in, top, moov_idx, moov_orig, tracks, has_moof, scan_ok)) {
+        msg.report(MessageLevel::warning,
+                   std::string("ISOBMFF contains ") + why + ", skipping: " + input.u8string());
+        if (out_stats) out_stats->status = Status::skipped;
+        return false;
+    }
+    if (!scan_ok) {
+        msg.report(MessageLevel::error, "cannot read ISOBMFF boxes from " + input.u8string());
+        return false;
+    }
+
     if (has_moof) {
         return clean_fmp4_file(in, file_size, top, moov_idx, mdats, moov_orig, moov_children,
                                tracks, input, output, cfg, msg, out_stats);
@@ -3725,7 +3855,8 @@ bool verify_isobmff_equal(const std::filesystem::path& a,
         pa.special.has_drm || pb.special.has_drm ||
         pa.special.has_c2pa || pb.special.has_c2pa ||
         pa.special.has_gps || pb.special.has_gps ||
-        pa.has_cmov || pb.has_cmov) {
+        pa.has_cmov || pb.has_cmov ||
+        pa.has_unknown_offsets || pb.has_unknown_offsets) {
         return false;
     }
     if (pa.tracks.size() != pb.tracks.size()) return false;

@@ -2,6 +2,7 @@
 #include "codec_clean.hpp"
 #include "io_util.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>

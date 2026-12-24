@@ -2197,6 +2197,194 @@ void test_review_container_regressions(const fs::path& dir) {
         EXPECT(!clean_file(unk_p, dir / "rev_unk_saio_out.mp4", quiet, &st_u));
         EXPECT(st_u.status == Status::skipped);
     }
+
+    // Defect 1 (2026-12-24 #2): H.264/HEVC filler NAL and AV1 OBU_PADDING with non-filler payload must be kept & verified
+    {
+        // H.264 length-prefixed sample (MP4)
+        const std::vector<uint8_t> idr = {0x65, 0x88, 0x84, 0x21, 0xA0};
+        const std::vector<uint8_t> text_filler = {0x0C, 0xFF, 0xFF, 'N', 'O', 'T', 'A', 0xFF, 0x80};
+        const std::vector<uint8_t> bad_tail_filler = {0x0C, 0xFF, 0x80, 0x01};
+        const std::vector<uint8_t> no_trail_filler = {0x0C, 0xFF, 0xFF};
+        const std::vector<uint8_t> real_filler = {0x0C, 0xFF, 0xFF, 0x80, 0x00};
+
+        std::vector<uint8_t> s_h264;
+        append_vec(s_h264, lp_nal(idr));
+        append_vec(s_h264, lp_nal(text_filler));
+        append_vec(s_h264, lp_nal(bad_tail_filler));
+        append_vec(s_h264, lp_nal(no_trail_filler));
+        append_vec(s_h264, lp_nal(real_filler));
+        const auto sr_h = clean_sample(s_h264.data(), s_h264.size(), VideoCodec::h264, 4, {}, false, quiet);
+        EXPECT(sr_h.parsed && sr_h.shrunk);
+        EXPECT(sr_h.filler_saved_bytes == 4u + real_filler.size());
+        EXPECT(verify_sample_equal(s_h264.data(), s_h264.size(), sr_h.data.data(), sr_h.data.size(),
+                                   VideoCodec::h264, 4, {}, false, true, true));
+        // removing text_filler must fail verify_sample_equal
+        const auto only_idr = lp_nal(idr);
+        EXPECT(!verify_sample_equal(s_h264.data(), s_h264.size(), only_idr.data(), only_idr.size(),
+                                    VideoCodec::h264, 4, {}, false, true, true));
+
+        // H.264 Annex-B file with non-standard filler text
+        const std::vector<uint8_t> sc4 = {0, 0, 0, 1};
+        std::vector<uint8_t> ab_in, ab_stripped;
+        append_vec(ab_in, sc4); append_vec(ab_in, kH264Sps0);
+        append_vec(ab_in, sc4); append_vec(ab_in, kH264Pps0);
+        append_vec(ab_in, sc4); append_vec(ab_in, idr);
+        ab_stripped = ab_in;
+        append_vec(ab_in, sc4); append_vec(ab_in, text_filler);
+        const fs::path ab_in_p = dir / "rev_filler_text.264";
+        const fs::path ab_out_p = dir / "rev_filler_text_out.264";
+        const fs::path ab_bad_p = dir / "rev_filler_text_bad.264";
+        write_bytes(ab_in_p, ab_in);
+        write_bytes(ab_bad_p, ab_stripped);
+        Stats st_ab;
+        EXPECT(clean_file(ab_in_p, ab_out_p, quiet, &st_ab));
+        EXPECT(st_ab.status == Status::unchanged);
+        EXPECT(st_ab.filler_saved_bytes == 0u);
+        EXPECT(read_bytes(ab_out_p) == ab_in);
+        EXPECT(!verify_equal(ab_in_p, ab_bad_p, quiet.on_message));
+
+        // HEVC FD_NUT (38) with non-0xFF payload
+        const std::vector<uint8_t> hevc_idr = {0x26, 0x01, 0xAF, 0x08};
+        const std::vector<uint8_t> hevc_text_fd = {0x4C, 0x01, 0xFF, 'N', 'O', 'T', 'A', 0x80};
+        std::vector<uint8_t> s_hevc;
+        append_vec(s_hevc, lp_nal(hevc_idr));
+        append_vec(s_hevc, lp_nal(hevc_text_fd));
+        const auto sr_he = clean_sample(s_hevc.data(), s_hevc.size(), VideoCodec::hevc, 4, {}, false, quiet);
+        EXPECT(sr_he.parsed && !sr_he.shrunk && sr_he.data == s_hevc);
+        const auto only_hevc_idr = lp_nal(hevc_idr);
+        EXPECT(!verify_sample_equal(s_hevc.data(), s_hevc.size(), only_hevc_idr.data(), only_hevc_idr.size(),
+                                    VideoCodec::hevc, 4, {}, false, true, true));
+
+        // AV1 OBU_PADDING (15) with non-zero payload kept; trailing-bit 0x80 + zeros stripped
+        const std::vector<uint8_t> av1_text_pad = {
+            0x0A, 0x03, 1, 2, 3,
+            0x7A, 0x04, 'N', 'O', 'T', 'A',
+            0x7A, 0x04, 0x00, 0x00, 0x00, 0x80
+        };
+        const auto sr_av1 = clean_sample(av1_text_pad.data(), av1_text_pad.size(), VideoCodec::av1, 0, {}, false, quiet);
+        EXPECT(sr_av1.parsed && sr_av1.shrunk);
+        EXPECT(sr_av1.filler_saved_bytes == 6u);
+        EXPECT(verify_sample_equal(av1_text_pad.data(), av1_text_pad.size(), sr_av1.data.data(), sr_av1.data.size(),
+                                   VideoCodec::av1, 0, {}, false, false, true));
+        const std::vector<uint8_t> av1_only_seq = {0x0A, 0x03, 1, 2, 3};
+        EXPECT(!verify_sample_equal(av1_text_pad.data(), av1_text_pad.size(), av1_only_seq.data(), av1_only_seq.size(),
+                                    VideoCodec::av1, 0, {}, false, false, true));
+    }
+
+    // Improvement 2 (2026-12-24 #2): fMP4 with initial moov samples + roll sgpd/sbgp defragments cleanly; non-roll sbgp refused
+    {
+        auto make_fmp4_with_sbgp = [&](const char (&gtype)[5]) {
+            const std::vector<uint8_t> a_s = {0x21, 0x10, 0x05, 0x06};
+            std::vector<uint8_t> stts_p(16, 0);
+            write_be32(stts_p.data() + 4, 1u); write_be32(stts_p.data() + 8, 2u); write_be32(stts_p.data() + 12, 1024u);
+            std::vector<uint8_t> stsc_p(20, 0);
+            write_be32(stsc_p.data() + 4, 1u); write_be32(stsc_p.data() + 8, 1u); write_be32(stsc_p.data() + 12, 2u); write_be32(stsc_p.data() + 16, 1u);
+            std::vector<uint8_t> stsz_p(20, 0);
+            write_be32(stsz_p.data() + 8, 2u); write_be32(stsz_p.data() + 12, 4u); write_be32(stsz_p.data() + 16, 4u);
+
+            std::vector<uint8_t> sgpd_p;
+            append_be32(sgpd_p, 0x01000000u);
+            sgpd_p.insert(sgpd_p.end(), gtype, gtype + 4);
+            append_be32(sgpd_p, 2u);
+            append_be32(sgpd_p, 1u);
+            sgpd_p.push_back(0xFFu); sgpd_p.push_back(0xFFu);
+
+            std::vector<uint8_t> sbgp_p;
+            append_be32(sbgp_p, 0u);
+            sbgp_p.insert(sbgp_p.end(), gtype, gtype + 4);
+            append_be32(sbgp_p, 1u);
+            append_be32(sbgp_p, 2u); // initial 2 moov samples
+            append_be32(sbgp_p, 1u);
+
+            auto build_moov = [&](uint32_t mdat1_off) {
+                std::vector<uint8_t> stco_p(12, 0);
+                write_be32(stco_p.data() + 4, 1u); write_be32(stco_p.data() + 8, mdat1_off);
+                std::vector<uint8_t> stbl_p;
+                append_vec(stbl_p, make_sound_stsd("mp4a"));
+                append_vec(stbl_p, make_box("stts", stts_p));
+                append_vec(stbl_p, make_box("stsc", stsc_p));
+                append_vec(stbl_p, make_box("stsz", stsz_p));
+                append_vec(stbl_p, make_box("stco", stco_p));
+                append_vec(stbl_p, make_box("sgpd", sgpd_p));
+                append_vec(stbl_p, make_box("sbgp", sbgp_p));
+                std::vector<uint8_t> minf_p;
+                append_vec(minf_p, make_box("smhd", std::vector<uint8_t>(8, 0)));
+                append_vec(minf_p, make_dinf(true));
+                append_vec(minf_p, make_box("stbl", stbl_p));
+                std::vector<uint8_t> mdia_p;
+                append_vec(mdia_p, make_mdhd(48000u, 2048u));
+                append_vec(mdia_p, make_hdlr("soun"));
+                append_vec(mdia_p, make_box("minf", minf_p));
+                std::vector<uint8_t> trak_p;
+                append_vec(trak_p, make_tkhd(1u, 2048u));
+                append_vec(trak_p, make_box("mdia", mdia_p));
+                std::vector<uint8_t> trex_p;
+                append_be32(trex_p, 0u); append_be32(trex_p, 1u); append_be32(trex_p, 1u);
+                append_be32(trex_p, 1024u); append_be32(trex_p, 4u); append_be32(trex_p, 0x02000000u);
+                std::vector<uint8_t> moov_p;
+                append_vec(moov_p, make_mvhd(48000u, 2048u));
+                append_vec(moov_p, make_box("trak", trak_p));
+                append_vec(moov_p, make_box("mvex", make_box("trex", trex_p)));
+                return make_box("moov", moov_p);
+            };
+            const auto ftyp = make_ftyp();
+            const auto m0 = build_moov(0);
+            const uint32_t mdat1_off = static_cast<uint32_t>(ftyp.size() + m0.size() + 8u);
+            std::vector<uint8_t> mdat1_p;
+            append_vec(mdat1_p, a_s); append_vec(mdat1_p, a_s);
+
+            auto build_moof = [&](uint32_t seq, uint64_t tfdt, int32_t data_off) {
+                std::vector<uint8_t> mfhd_p; append_be32(mfhd_p, 0u); append_be32(mfhd_p, seq);
+                std::vector<uint8_t> tfhd_p; append_be32(tfhd_p, 0x020000u); append_be32(tfhd_p, 1u);
+                std::vector<uint8_t> tfdt_p; append_be32(tfdt_p, 0x01000000u); append_be64(tfdt_p, tfdt);
+                std::vector<uint8_t> trun_p; append_be32(trun_p, 0x00000001u); append_be32(trun_p, 2u); append_be32(trun_p, static_cast<uint32_t>(data_off));
+                std::vector<uint8_t> traf_p;
+                append_vec(traf_p, make_box("tfhd", tfhd_p));
+                append_vec(traf_p, make_box("tfdt", tfdt_p));
+                append_vec(traf_p, make_box("trun", trun_p));
+                std::vector<uint8_t> mp;
+                append_vec(mp, make_box("mfhd", mfhd_p));
+                append_vec(mp, make_box("traf", traf_p));
+                return make_box("moof", mp);
+            };
+            const auto mf0 = build_moof(1, 2048, 0);
+            std::vector<uint8_t> out;
+            append_vec(out, ftyp);
+            append_vec(out, build_moov(mdat1_off));
+            append_vec(out, make_box("mdat", mdat1_p));
+            for (uint32_t f = 0; f < 2u; ++f) {
+                append_vec(out, build_moof(f + 1u, 2048u + static_cast<uint64_t>(f) * 2048u,
+                                           static_cast<int32_t>(mf0.size() + 8u)));
+                append_vec(out, make_box("mdat", mdat1_p));
+            }
+            return out;
+        };
+
+        // roll sgpd/sbgp -> defragments and extends sbgp sample_count from 2 to 6
+        const fs::path roll_in = dir / "rev_fmp4_roll.mp4";
+        const fs::path roll_out = dir / "rev_fmp4_roll_out.mp4";
+        write_bytes(roll_in, make_fmp4_with_sbgp("roll"));
+        Stats st_r;
+        EXPECT(clean_file(roll_in, roll_out, quiet, &st_r));
+        EXPECT(st_r.status == Status::ok);
+        EXPECT(st_r.mp4_fragments_merged == 2u);
+        EXPECT(verify_equal(roll_in, roll_out, quiet.on_message));
+        const auto rb = read_bytes(roll_out);
+        const std::string stag = "sbgp";
+        const auto it = std::search(rb.begin(), rb.end(), stag.begin(), stag.end());
+        EXPECT(it != rb.end());
+        if (it != rb.end() && static_cast<std::size_t>(rb.end() - it) >= 24u) {
+            const uint32_t new_cnt = read_be32(&(*(it + 16)));
+            EXPECT(new_cnt == 6u);
+        }
+
+        // non-roll sbgp (rap ) must still be refused
+        const fs::path rap_in = dir / "rev_fmp4_rap.mp4";
+        write_bytes(rap_in, make_fmp4_with_sbgp("rap "));
+        Stats st_rap;
+        EXPECT(!clean_file(rap_in, dir / "rev_fmp4_rap_out.mp4", quiet, &st_rap));
+        EXPECT(st_rap.status == Status::skipped);
+    }
 }
 
 } // namespace

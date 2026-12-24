@@ -186,10 +186,19 @@ bool is_param_set_nal(VideoCodec codec, uint8_t nal_type) {
     return false;
 }
 
-bool is_filler_nal(VideoCodec codec, uint8_t nal_type) {
-    if (codec == VideoCodec::h264) return nal_type == 12u;
-    if (codec == VideoCodec::hevc) return nal_type == 38u;
-    return false;
+bool is_valid_av1_padding_payload(const uint8_t* payload, std::size_t len) {
+    if (len == 0u) return true;
+    if (!payload) return false;
+    std::size_t i = 0;
+    while (i < len && payload[i] == 0x00u) ++i;
+    if (i == len) return true;
+    if (payload[i] != 0x80u) return false;
+    ++i;
+    while (i < len) {
+        if (payload[i] != 0x00u) return false;
+        ++i;
+    }
+    return true;
 }
 
 bool is_aud_nal(VideoCodec codec, uint8_t nal_type) {
@@ -456,6 +465,29 @@ bool is_pure_filler_sei_nal(const uint8_t* nal, std::size_t len, bool is_hevc) {
     return true;
 }
 
+bool is_valid_filler_nal(const uint8_t* nal, std::size_t len, bool is_hevc) {
+    const std::size_t hdr_len = is_hevc ? 2u : 1u;
+    if (!nal || len <= hdr_len) return false;
+    if ((nal[0] & 0x80u) != 0u) return false;
+    if (is_hevc) {
+        if ((nal[1] & 0x07u) == 0u) return false;
+        const uint8_t nt = static_cast<uint8_t>((static_cast<unsigned>(nal[0]) >> 1u) & 0x3Fu);
+        if (nt != 38u) return false;
+    } else {
+        const uint8_t nt = static_cast<uint8_t>(nal[0] & 0x1Fu);
+        if (nt != 12u) return false;
+    }
+    std::size_t i = hdr_len;
+    while (i < len && nal[i] == 0xFFu) ++i;
+    if (i >= len || nal[i] != 0x80u) return false;
+    ++i;
+    while (i < len) {
+        if (nal[i] != 0x00u) return false;
+        ++i;
+    }
+    return true;
+}
+
 bool verify_sei_nals_equal(const uint8_t* a, std::size_t a_len,
                            const uint8_t* b, std::size_t b_len,
                            bool is_hevc) {
@@ -557,7 +589,7 @@ SampleResult clean_sample(const uint8_t* sample,
 
         for (const auto& n : nals) {
             const std::size_t unit_total = static_cast<std::size_t>(nal_length_size) + n.len;
-            if (cfg.strip_filler && detail::is_filler_nal(codec, n.type)) {
+            if (cfg.strip_filler && detail::is_valid_filler_nal(n.ptr, n.len, is_hevc)) {
                 res.filler_saved_bytes += unit_total;
                 continue;
             }
@@ -619,7 +651,8 @@ SampleResult clean_sample(const uint8_t* sample,
         out.reserve(size);
 
         for (const auto& o : obus) {
-            if (cfg.strip_filler && o.type == 15u) {
+            if (cfg.strip_filler && o.type == 15u &&
+                detail::is_valid_av1_padding_payload(o.payload, o.payload_size)) {
                 res.filler_saved_bytes += o.total_size;
                 continue;
             }
@@ -683,7 +716,7 @@ bool verify_sample_equal(const uint8_t* a,
             kept.reserve(src.size());
             bool modified_ps = false;
             for (const auto& n : src) {
-                if (detail::is_filler_nal(codec, n.type)) continue;
+                if (detail::is_valid_filler_nal(n.ptr, n.len, is_hevc)) continue;
                 if (allow_aud_strip && detail::is_aud_nal(codec, n.type)) continue;
                 if (detail::is_param_set_nal(codec, n.type)) {
                     const bool in_cfg = (n.layer_id == 0u) &&
@@ -736,7 +769,7 @@ bool verify_sample_equal(const uint8_t* a,
             std::vector<detail::ParsedObu> kept;
             kept.reserve(src.size());
             for (const auto& o : src) {
-                if (o.type == 15u) continue;
+                if (o.type == 15u && detail::is_valid_av1_padding_payload(o.payload, o.payload_size)) continue;
                 if (allow_td_strip && o.type == 2u && o.payload_size == 0u) continue;
                 kept.push_back(o);
             }

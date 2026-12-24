@@ -667,7 +667,11 @@ struct TrackInfo {
     bool has_subs = false;
     bool has_saio = false;
     bool has_sdtp = false;
-    bool has_sbgp = false;
+    bool has_unsupported_sbgp = false;
+    bool has_roll_sbgp = false;
+    bool has_roll_sgpd = false;
+    uint32_t roll_sbgp_sample_count = 0;
+    uint32_t roll_sbgp_group_idx = 0;
     bool external_dref = false;
     bool encrypted = false;
     bool has_elst = false;
@@ -925,8 +929,22 @@ bool parse_track(const uint8_t* moov_data, uint64_t moov_start, const Box& trak,
                         tr.has_stz2 = true;
                     } else if (sc.is("subs")) {
                         tr.has_subs = true;
-                    } else if (sc.is("sbgp") || sc.is("sgpd")) {
-                        tr.has_sbgp = true;
+                    } else if (sc.is("sbgp")) {
+                        if (!tr.has_roll_sbgp && plen == 20u && sp[0] == 0u &&
+                            std::memcmp(sp + 4, "roll", 4) == 0 &&
+                            read_be32(sp + 8) == 1u && read_be32(sp + 16) >= 1u) {
+                            tr.has_roll_sbgp = true;
+                            tr.roll_sbgp_sample_count = read_be32(sp + 12);
+                            tr.roll_sbgp_group_idx = read_be32(sp + 16);
+                        } else {
+                            tr.has_unsupported_sbgp = true;
+                        }
+                    } else if (sc.is("sgpd")) {
+                        if (!tr.has_roll_sgpd && plen >= 8u && std::memcmp(sp + 4, "roll", 4) == 0) {
+                            tr.has_roll_sgpd = true;
+                        } else {
+                            tr.has_unsupported_sbgp = true;
+                        }
                     } else if (sc.is("sdtp")) {
                         if (plen < 4u) { err = "truncated sdtp"; return false; }
                         tr.has_sdtp = true;
@@ -1043,6 +1061,10 @@ bool parse_track(const uint8_t* moov_data, uint64_t moov_start, const Box& trak,
                             tr.stss[i] = read_be32(sp + 8u + static_cast<std::size_t>(i) * 4u);
                         }
                     }
+                }
+                if (tr.has_roll_sbgp != tr.has_roll_sgpd ||
+                    (tr.has_roll_sbgp && tr.roll_sbgp_sample_count != tr.sample_count)) {
+                    tr.has_unsupported_sbgp = true;
                 }
                 if (tr.is_sound && tr.const_sample_size > 0u) {
                     if (!stsd_ptr || !verify_sound_const_sample_size(stsd_ptr, stsd_len, tr.const_sample_size)) {
@@ -1998,7 +2020,8 @@ bool rebuild_stbl_box(const uint8_t* moov_data, uint64_t moov_start, const Box& 
         if (strip_pad && is_removable_padding_mem(moov_data, moov_start, c)) continue;
         // drop old sample tables that are rebuilt below
         if (c.is("stts") || c.is("ctts") || c.is("stss") || c.is("sdtp") ||
-            c.is("stsc") || c.is("stsz") || c.is("stco") || c.is("co64") || c.is("cslg")) {
+            c.is("sbgp") || c.is("stsc") || c.is("stsz") || c.is("stco") ||
+            c.is("co64") || c.is("cslg")) {
             continue;
         }
         if (c.is("stsd")) {
@@ -2099,6 +2122,20 @@ bool rebuild_stbl_box(const uint8_t* moov_data, uint64_t moov_start, const Box& 
         append_be32(p, 0u);
         for (const auto& s : dt.samples) p.push_back(s.sdtp_byte);
         const auto box = wrap_box("sdtp", p);
+        body.insert(body.end(), box.begin(), box.end());
+    }
+
+    // 3c. sbgp (extend uniform roll group to cover all defragmented samples)
+    if (tr.has_roll_sbgp) {
+        std::vector<uint8_t> p;
+        p.reserve(20u);
+        append_be32(p, 0u);
+        static constexpr uint8_t kRoll[4] = {'r', 'o', 'l', 'l'};
+        p.insert(p.end(), kRoll, kRoll + 4);
+        append_be32(p, 1u);
+        append_be32(p, static_cast<uint32_t>(dt.samples.size()));
+        append_be32(p, tr.roll_sbgp_group_idx);
+        const auto box = wrap_box("sbgp", p);
         body.insert(body.end(), box.begin(), box.end());
     }
 
@@ -2381,12 +2418,14 @@ bool clean_fmp4_file(std::ifstream& in, uint64_t file_size,
         if (mc.is("mvhd")) {
             if (!parse_mvhd_info(moov_orig.data(), moov_box.start, mc, mvhd_timescale, mvhd_orig_dur)) {
                 msg.report(MessageLevel::warning, "invalid mvhd in fMP4, skipping: " + input.u8string());
+                if (out_stats) out_stats->status = Status::skipped;
                 return false;
             }
             found_mvhd = true;
         } else if (mc.is("mvex")) {
             if (!parse_trex_defaults(moov_orig.data(), moov_box.start, mc, trex_map, err)) {
                 msg.report(MessageLevel::warning, "invalid mvex (" + err + "): " + input.u8string());
+                if (out_stats) out_stats->status = Status::skipped;
                 return false;
             }
         }
@@ -2417,7 +2456,7 @@ bool clean_fmp4_file(std::ifstream& in, uint64_t file_size,
     }
 
     for (const auto& tr : tracks) {
-        if (tr.has_sdtp || tr.has_sbgp || tr.has_subs || tr.has_stz2 || tr.sound_const_size_untrusted) {
+        if (tr.has_sdtp || tr.has_unsupported_sbgp || tr.has_subs || tr.has_stz2 || tr.sound_const_size_untrusted) {
             msg.report(MessageLevel::warning, "unsupported fMP4 sample table (sdtp/sbgp/subs/stz2/sound stsz mismatch), skipping: " + input.u8string());
             if (out_stats) out_stats->status = Status::skipped;
             return false;
@@ -2953,13 +2992,13 @@ bool verify_defrag_equal(ParsedIso& pa, ParsedIso& pb) {
     if (pa.tracks.size() != pb.tracks.size()) return false;
     for (const auto& tr : pa.tracks) {
         if (tr.is_hint || tr.external_dref || tr.has_subs || tr.has_stz2 ||
-            tr.has_sdtp || tr.has_sbgp || tr.sound_const_size_untrusted) {
+            tr.has_sdtp || tr.has_unsupported_sbgp || tr.sound_const_size_untrusted) {
             return false;
         }
     }
     for (const auto& tr : pb.tracks) {
         if (tr.is_hint || tr.external_dref || tr.has_subs || tr.has_stz2 ||
-            tr.has_sbgp || tr.sound_const_size_untrusted) {
+            tr.has_unsupported_sbgp || tr.sound_const_size_untrusted) {
             return false;
         }
     }
@@ -3205,8 +3244,8 @@ bool verify_defrag_equal(ParsedIso& pa, ParsedIso& pb) {
             }
         }
 
-        // verify stsd byte-for-byte
-        auto get_stsd = [](const ParsedIso& pi, const Box& trak) -> std::vector<uint8_t> {
+        // verify stsd and optional roll sgpd byte-for-byte
+        auto get_stbl_box = [](const ParsedIso& pi, const Box& trak, const char (&tag)[5]) -> std::vector<uint8_t> {
             std::vector<Box> tc, mc, mnc, sc;
             if (!parse_boxes_mem(pi.moov_buf.data(), pi.moov_box.start, trak.payload_start(), trak.end(), tc)) return {};
             for (const auto& t : tc) {
@@ -3219,7 +3258,7 @@ bool verify_defrag_equal(ParsedIso& pa, ParsedIso& pb) {
                         if (!mn.is("stbl")) continue;
                         if (!parse_boxes_mem(pi.moov_buf.data(), pi.moov_box.start, mn.payload_start(), mn.end(), sc)) return {};
                         for (const auto& s : sc) {
-                            if (s.is("stsd")) {
+                            if (s.is(tag)) {
                                 const uint8_t* p = pi.moov_buf.data() + (s.start - pi.moov_box.start);
                                 return std::vector<uint8_t>(p, p + s.total_size);
                             }
@@ -3229,9 +3268,19 @@ bool verify_defrag_equal(ParsedIso& pa, ParsedIso& pb) {
             }
             return {};
         };
-        const auto stsd_a = get_stsd(pa, ta.trak_box);
-        const auto stsd_b = get_stsd(pb, tb.trak_box);
+        const auto stsd_a = get_stbl_box(pa, ta.trak_box, "stsd");
+        const auto stsd_b = get_stbl_box(pb, tb.trak_box, "stsd");
         if (stsd_a.empty() || stsd_a != stsd_b) return false;
+        if (ta.has_roll_sbgp != tb.has_roll_sbgp || ta.has_roll_sgpd != tb.has_roll_sgpd) return false;
+        if (ta.has_roll_sbgp) {
+            if (tb.roll_sbgp_group_idx != ta.roll_sbgp_group_idx ||
+                tb.roll_sbgp_sample_count != dta[ti].samples.size()) {
+                return false;
+            }
+            const auto sgpd_a = get_stbl_box(pa, ta.trak_box, "sgpd");
+            const auto sgpd_b = get_stbl_box(pb, tb.trak_box, "sgpd");
+            if (sgpd_a.empty() || sgpd_a != sgpd_b) return false;
+        }
 
         // verify sample timeline, sdtp dependency flags, and payloads
         const auto& sa = dta[ti].samples;

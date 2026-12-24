@@ -289,11 +289,10 @@ bool clean_annexb_file(const std::filesystem::path& input,
 
         const uint8_t nt = is_hevc ? static_cast<uint8_t>((static_cast<unsigned>(nal[0]) >> 1u) & 0x3Fu)
                                    : static_cast<uint8_t>(nal[0] & 0x1Fu);
-        const bool is_filler = is_hevc ? (nt == 38u) : (nt == 12u);
         const bool is_aud = is_hevc ? (nt == 35u) : (nt == 9u);
         const bool is_sei = is_hevc ? (nt == 39u || nt == 40u) : (nt == 6u);
 
-        if (cfg.strip_filler && is_filler) {
+        if (cfg.strip_filler && is_valid_filler_nal(nal, nlen, is_hevc)) {
             st.samples_shrunk++;
             st.filler_saved_bytes += raw.size();
             continue;
@@ -408,7 +407,8 @@ bool verify_annexb_equal(const std::filesystem::path& a,
             if (nlen >= min_hdr && (p[0] & 0x80u) == 0u && (!is_hevc || (p[1] & 0x07u) != 0u)) {
                 const uint8_t nt = is_hevc ? static_cast<uint8_t>((static_cast<unsigned>(p[0]) >> 1u) & 0x3Fu)
                                            : static_cast<uint8_t>(p[0] & 0x1Fu);
-                if (is_hevc ? (nt == 38u || nt == 35u) : (nt == 12u || nt == 9u)) continue;
+                if (is_valid_filler_nal(p, nlen, is_hevc)) continue;
+                if (is_hevc ? (nt == 35u) : (nt == 9u)) continue;
                 if ((is_hevc ? (nt == 39u || nt == 40u) : (nt == 6u)) &&
                     is_pure_filler_sei_nal(p, nlen, is_hevc)) {
                     continue;

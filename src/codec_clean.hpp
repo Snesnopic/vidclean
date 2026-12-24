@@ -32,6 +32,9 @@ bool verify_sei_nals_equal(const uint8_t* a, std::size_t a_len,
 // returns true if sei nal consists solely of valid filler_payload (payloadType == 3) messages
 bool is_pure_filler_sei_nal(const uint8_t* nal, std::size_t len, bool is_hevc);
 
+// returns true if nal is a valid H.264 (12) or HEVC (38) filler_data unit (0xFF* 0x80 0x00*)
+bool is_valid_filler_nal(const uint8_t* nal, std::size_t len, bool is_hevc);
+
 bool is_valid_h264_sps_header(const uint8_t* nal, std::size_t len);
 bool is_valid_hevc_nal_header(const uint8_t* nal, std::size_t len);
 

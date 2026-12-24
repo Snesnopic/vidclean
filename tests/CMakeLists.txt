@@ -1,0 +1,10 @@
+add_executable(vidclean_tests unit_tests.cpp)
+target_link_libraries(vidclean_tests PRIVATE vidclean_lib)
+target_include_directories(vidclean_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+if(MSVC)
+    target_compile_options(vidclean_tests PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(vidclean_tests PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow)
+endif()
+
+add_test(NAME vidclean_tests COMMAND vidclean_tests)

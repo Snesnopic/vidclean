@@ -8,7 +8,7 @@
 #include <vector>
 
 #ifndef VIDCLEAN_VERSION
-#define VIDCLEAN_VERSION "0.1.0"
+#define VIDCLEAN_VERSION "1.0.0"
 #endif
 
 namespace {

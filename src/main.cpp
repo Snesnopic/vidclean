@@ -67,6 +67,10 @@ const char* format_name(vidclean::ContainerFormat fmt) {
 }
 
 int run_cli(const std::vector<std::filesystem::path>& args) {
+    if (args.empty()) {
+        print_help();
+        return EXIT_SUCCESS;
+    }
     vidclean::Config cfg;
     bool verify_mode = false;
     std::vector<std::filesystem::path> pos;
